@@ -1,0 +1,369 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>A-TIG Weld Cross-Section AR</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #182331; color: white; font: 15px system-ui, sans-serif; }
+    canvas { display: block; touch-action: none; }
+    #panel {
+      position: fixed; bottom: 0; left: 0; right: 0; z-index: 1;
+      background: #142230ee; padding: 12px;
+      padding-bottom: max(12px, env(safe-area-inset-bottom));
+    }
+    h1 { font-size: 19px; margin: 0 0 8px; }
+    form, .controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+    label { display: grid; gap: 3px; }
+    input, select, button { font: inherit; padding: 5px 7px; }
+    input { width: 7em; }
+    p { margin: 7px 0; }
+    #result { color: #ffd18a; }
+    small { color: #cad7e4; }
+  </style>
+</head>
+<body>
+  <div id="overlay">
+    <section id="panel">
+      <h1>A-TIG Weld Cross-Section</h1>
+      <form id="inputs">
+        <label>Current (A)
+          <input id="current" type="number" step="any" value="190" required>
+        </label>
+        <label>Speed (mm/min)
+          <input id="speed" type="number" step="any" value="120" required>
+        </label>
+        <label>Flux (mg/cm²)
+          <input id="flux" type="number" step="any" value="1.40" required>
+        </label>
+        <button type="submit">Predict weld</button>
+      </form>
+
+      <p id="result" aria-live="polite"></p>
+      <div class="controls">
+        <label>Display scale
+          <select id="scale">
+            <option value="1">1×</option>
+            <option value="10" selected>10×</option>
+          </select>
+        </label>
+        <button id="left">← Rotate</button>
+        <button id="right">Rotate →</button>
+        <button id="ar" disabled>Start AR</button>
+      </div>
+      <p id="status" aria-live="polite">Checking camera AR support…</p>
+      <small>Schematic fusion boundary. Readouts show unscaled dimensions.</small>
+    </section>
+  </div>
+
+  <script type="module">
+    import * as THREE from
+      'https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js';
+
+    const $ = id => document.getElementById(id);
+    const setStatus = text => { $('status').textContent = text; };
+
+    // Distinct experimental settings: current, travel speed, flux loading.
+    const tested = [
+      [215, 95, 0.81], [190, 120, 1.40], [190, 120, 0.40],
+      [165, 145, 2.00], [215, 145, 2.00], [165, 145, 0.81],
+      [165, 95, 2.00], [230, 120, 1.40], [215, 145, 0.81],
+      [165, 95, 0.81], [150, 120, 1.40], [215, 95, 2.00],
+      [190, 160, 1.40], [190, 120, 2.40], [190, 80, 1.40]
+    ];
+
+    function coded(I, S, F) {
+      return new THREE.Vector3((I - 190) / 25, (S - 120) / 25, (F - 1.40) / 0.60);
+    }
+
+    // Find supporting planes of the experimental convex hull.
+    function hullPlanes(points) {
+      const planes = [];
+      const tol = 1e-8;
+
+      for (let a = 0; a < points.length - 2; a++) {
+        for (let b = a + 1; b < points.length - 1; b++) {
+          for (let c = b + 1; c < points.length; c++) {
+            const u = points[b].clone().sub(points[a]);
+            const v = points[c].clone().sub(points[a]);
+            const n = u.cross(v);
+            if (n.lengthSq() < tol * tol) continue;
+            n.normalize();
+
+            let offset = -n.dot(points[a]);
+            const distances = points.map(p => n.dot(p) + offset);
+            const max = Math.max(...distances);
+            const min = Math.min(...distances);
+            if (max > tol && min < -tol) continue;
+            if (max > tol) {
+              n.negate();
+              offset = -offset;
+            }
+            planes.push({ n, offset });
+          }
+        }
+      }
+      return planes;
+    }
+
+    const planes = hullPlanes(tested.map(([I, S, F]) => coded(I, S, F)));
+
+    function predict(I, S, F) {
+      if (![I, S, F].every(Number.isFinite)) {
+        throw new Error('Enter a number for each process parameter.');
+      }
+
+      const q = coded(I, S, F);
+      if (planes.some(p => p.n.dot(q) + p.offset > 1e-8)) {
+        throw new Error('Outside the tested parameter region.');
+      }
+
+      const { x: i, y: s, z: f } = q;
+      const depth = 4.76535813 + 0.82972561*i - 0.74466463*s + 0.34256092*f;
+      const width = 7.94550456 + 0.91600610*i - 0.66966463*s - 0.45136829*f;
+
+      return { depth, width, ratio: depth / width };
+    }
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(
+      45, innerWidth / innerHeight, 0.01, 30
+    );
+    const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.setClearColor(0x000000, 0);
+    renderer.xr.enabled = true;
+    renderer.xr.setReferenceSpaceType('local');
+    document.body.prepend(renderer.domElement);
+
+    // Keep the placement transform separate so predictions update in place.
+    const placement = new THREE.Group();
+    const model = new THREE.Group();
+    const fusion = new THREE.Group();
+    placement.add(model);
+    model.add(fusion);
+    scene.add(placement);
+
+    const plateHeight = 0.010; // Illustrative 10 mm coupon thickness.
+    const plateFace = 0.011;
+    const plateGeometry = new THREE.BoxGeometry(0.035, plateHeight, 0.022);
+    plateGeometry.translate(0, plateHeight / 2, 0);
+
+    const plate = new THREE.Mesh(plateGeometry,
+      new THREE.MeshBasicMaterial({ color: 0x607588 }));
+    const plateEdges = new THREE.LineSegments(
+      new THREE.EdgesGeometry(plateGeometry),
+      new THREE.LineBasicMaterial({ color: 0xb9cbdc })
+    );
+    model.add(plate, plateEdges);
+
+    const fusionMaterial = new THREE.MeshBasicMaterial({
+      color: 0xf6a144, side: THREE.DoubleSide
+    });
+    const outlineMaterial = new THREE.LineBasicMaterial({ color: 0xffe6aa });
+
+    function drawSection({ depth, width }) {
+      for (const child of [...fusion.children]) {
+        fusion.remove(child);
+        child.geometry.dispose();
+      }
+
+      // Millimetres to metres. The orange region lies below the plate top.
+      const d = depth / 1000;
+      const w = width / 1000;
+      const shape = new THREE.Shape();
+      const outline = [];
+
+      for (let j = 0; j <= 64; j++) {
+        const a = Math.PI * j / 64;
+        const x = -(w / 2) * Math.cos(a);
+        const y = plateHeight - d * Math.sin(a);
+        if (j === 0) shape.moveTo(x, y);
+        else shape.lineTo(x, y);
+        outline.push(new THREE.Vector3(x, y, plateFace + 0.00015));
+      }
+
+      shape.closePath();
+      const section = new THREE.Mesh(
+        new THREE.ShapeGeometry(shape), fusionMaterial
+      );
+      section.position.z = plateFace + 0.00010;
+
+      fusion.add(section, new THREE.LineLoop(
+        new THREE.BufferGeometry().setFromPoints(outline), outlineMaterial
+      ));
+    }
+
+    let yaw = 0;
+    let lastValid = '';
+    function updatePrediction() {
+      try {
+        const result = predict(
+          $('current').valueAsNumber,
+          $('speed').valueAsNumber,
+          $('flux').valueAsNumber
+        );
+        drawSection(result);
+        lastValid = `Depth ${result.depth.toFixed(3)} mm · ` +
+                    `Width ${result.width.toFixed(3)} mm · ` +
+                    `D/W ${result.ratio.toFixed(3)}`;
+        $('result').textContent = lastValid;
+      } catch (error) {
+        $('result').textContent = lastValid
+          ? `${error.message} Last valid prediction: ${lastValid}`
+          : error.message;
+      }
+    }
+
+    function applyScale() {
+      model.scale.setScalar(Number($('scale').value));
+    }
+
+    function rotate(increment) {
+      yaw += increment;
+      model.rotation.y = yaw;
+    }
+
+    $('inputs').addEventListener('submit', event => {
+      event.preventDefault();
+      updatePrediction();
+    });
+    $('scale').addEventListener('change', applyScale);
+    $('left').addEventListener('click', () => rotate(-Math.PI / 12));
+    $('right').addEventListener('click', () => rotate(Math.PI / 12));
+
+    let dragX = null;
+    renderer.domElement.addEventListener('pointerdown', event => {
+      if (renderer.xr.isPresenting) return;
+      dragX = event.clientX;
+      renderer.domElement.setPointerCapture(event.pointerId);
+    });
+    renderer.domElement.addEventListener('pointermove', event => {
+      if (dragX === null) return;
+      rotate((event.clientX - dragX) * 0.012);
+      dragX = event.clientX;
+    });
+    for (const event of ['pointerup', 'pointercancel']) {
+      renderer.domElement.addEventListener(event, () => { dragX = null; });
+    }
+
+    // AR placement ring.
+    const ringGeometry = new THREE.RingGeometry(0.035, 0.045, 40);
+    ringGeometry.rotateX(-Math.PI / 2);
+    const reticle = new THREE.Mesh(ringGeometry, new THREE.MeshBasicMaterial({
+      color: 0x64ffca, side: THREE.DoubleSide
+    }));
+    reticle.matrixAutoUpdate = false;
+    reticle.visible = false;
+    scene.add(reticle);
+
+    let hitSource = null;
+    let placed = false;
+
+    function resetPreview() {
+      placement.visible = true;
+      placement.position.set(0, 0, 0);
+      placement.quaternion.identity();
+      camera.position.set(0.22, 0.19, 0.68);
+      camera.lookAt(0, 0.03, 0);
+    }
+
+    resetPreview();
+    applyScale();
+    updatePrediction();
+
+    async function checkAR() {
+      try {
+        const supported = navigator.xr &&
+          await navigator.xr.isSessionSupported('immersive-ar');
+        $('ar').disabled = !supported;
+        setStatus(supported
+          ? '3D preview ready. Tap Start AR to place the coupon.'
+          : 'Camera AR is not available in this browser. You can use the 3D preview.');
+      } catch {
+        setStatus('Could not check camera AR support. The 3D preview is available.');
+      }
+    }
+
+    $('panel').addEventListener('beforexrselect', event => event.preventDefault());
+
+    const controller = renderer.xr.getController(0);
+    scene.add(controller);
+    controller.addEventListener('select', () => {
+      if (!reticle.visible) return;
+      placement.position.setFromMatrixPosition(reticle.matrix);
+      placement.quaternion.setFromRotationMatrix(reticle.matrix);
+      placement.visible = true;
+      placed = true;
+      reticle.visible = false;
+      setStatus('Coupon placed. Change the inputs and tap Predict weld to update it in place.');
+    });
+
+    $('ar').addEventListener('click', async () => {
+      const active = renderer.xr.getSession();
+      if (active) {
+        await active.end();
+        return;
+      }
+
+      let session;
+      $('ar').disabled = true;
+
+      try {
+        session = await navigator.xr.requestSession('immersive-ar', {
+          requiredFeatures: ['hit-test', 'dom-overlay'],
+          domOverlay: { root: $('overlay') }
+        });
+
+        session.addEventListener('end', () => {
+          hitSource?.cancel();
+          hitSource = null;
+          placed = false;
+          reticle.visible = false;
+          resetPreview();
+          $('ar').textContent = 'Start AR';
+          $('ar').disabled = false;
+          setStatus('3D preview ready.');
+        }, { once: true });
+
+        await renderer.xr.setSession(session);
+        placement.visible = false;
+        placed = false;
+
+        const viewerSpace = await session.requestReferenceSpace('viewer');
+        hitSource = await session.requestHitTestSource({ space: viewerSpace });
+
+        $('ar').textContent = 'Exit AR';
+        setStatus('Point the phone at a tabletop. When the green ring appears, tap the camera view above the controls.');
+      } catch (error) {
+        if (session) await session.end().catch(() => {});
+        setStatus(`Could not start camera AR: ${error.message}`);
+      } finally {
+        $('ar').disabled = false;
+      }
+    });
+
+    renderer.setAnimationLoop((time, frame) => {
+      if (frame && hitSource && !placed) {
+        const hit = frame.getHitTestResults(hitSource)[0];
+        const referenceSpace = renderer.xr.getReferenceSpace();
+        const pose = hit && referenceSpace && hit.getPose(referenceSpace);
+        reticle.visible = Boolean(pose);
+        if (pose) reticle.matrix.fromArray(pose.transform.matrix);
+      }
+
+      renderer.render(scene, camera);
+    });
+
+    window.addEventListener('resize', () => {
+      camera.aspect = innerWidth / innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(innerWidth, innerHeight);
+    });
+
+    checkAR();
+  </script>
+</body>
+</html>
